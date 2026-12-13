@@ -1,5 +1,41 @@
 
-from packages.agents.requirements.models import RequirementsResult
+from typing import Any
+
+from packages.agents.analyst.models import BusinessAnalysis
+from packages.agents.extraction.agent import SUPPORTED_CONSTRAINTS
+from packages.agents.requirements.models import (
+    OrganizedRequirements,
+    RequirementsResult,
+)
+
+
+SUPPORTED_OBJECTIVES = {
+    "allocation": ["minimize_cost"],
+    "inventory": ["minimize_cost"],
+    "routing": ["minimize_travel_time"],
+    "scheduling": ["minimize_makespan", "weighted_tardiness"],
+}
+
+REQUIRED_METADATA = {
+    "allocation": ["currency"],
+    "inventory": ["currency", "storage_capacity"],
+    "routing": [],
+    "scheduling": ["horizon"],
+}
+
+REQUIRED_DATASETS = {
+    "allocation": ["supplies", "demands", "lanes"],
+    "inventory": ["items", "periods"],
+    "routing": ["vehicles", "stops", "travel_minutes"],
+    "scheduling": ["machines", "jobs", "operations", "choices"],
+}
+
+OPTIONAL_DATASETS = {
+    "allocation": ["pools"],
+    "inventory": [],
+    "routing": [],
+    "scheduling": ["outages", "frozen"],
+}
 
 
 # Required top-level fields for Member 1's engine
@@ -132,10 +168,22 @@ def check_requirements(problem_type: str, available_data: dict):
             missing_fields.append(field)
             continue
 
+        effective_schema = schema
+        if (
+            problem_type == "scheduling"
+            and field == "jobs"
+            and available_data.get("objective") != "weighted_tardiness"
+        ):
+            # `Job.due` is optional in packages/ingestion/models.py unless weighted_tardiness is requested.
+            effective_schema = {
+                **schema,
+                "fields": [f for f in schema["fields"] if f != "due"],
+            }
+
         validate_records(
             available_data[field],
             field,
-            schema,
+            effective_schema,
             missing_fields,
             invalid_fields
         )
@@ -194,6 +242,77 @@ def check_requirements(problem_type: str, available_data: dict):
         invalid_fields=invalid_fields,
         clarification_questions=questions,
         status=status
+    )
+
+
+def organize_requirements(
+    analysis: BusinessAnalysis,
+    available_datasets: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> OrganizedRequirements:
+    """
+    Gather and organize the datasets, metadata, objectives, and constraint
+    categories required before rule extraction and problem formulation.
+    """
+    if analysis.problem_type == "unknown":
+        raise ValueError(
+            "Cannot organize requirements when problem_type is 'unknown'. "
+            "Clarify the business request first."
+        )
+
+    problem_type = analysis.problem_type
+    metadata = metadata or {}
+    provided = sorted(set(available_datasets or []))
+    required_datasets = list(REQUIRED_DATASETS[problem_type])
+    optional_datasets = list(OPTIONAL_DATASETS[problem_type])
+    supported_objectives = list(SUPPORTED_OBJECTIVES[problem_type])
+
+    resolved_objective = metadata.get("objective") or analysis.objective
+    if not resolved_objective and len(supported_objectives) == 1:
+        resolved_objective = supported_objectives[0]
+
+    missing_datasets: list[str] = []
+    if available_datasets is not None:
+        provided_set = set(provided)
+        missing_datasets = [
+            dataset for dataset in required_datasets if dataset not in provided_set
+        ]
+
+    missing_metadata = [
+        field
+        for field in REQUIRED_METADATA[problem_type]
+        if field not in metadata or metadata[field] is None
+    ]
+
+    questions: list[str] = list(analysis.clarification_questions)
+    for field in missing_metadata:
+        questions.append(f"Please provide the required metadata field: {field}.")
+    for dataset in missing_datasets:
+        questions.append(f"Please provide the required dataset: {dataset}.csv.")
+
+    # Deduplicate questions while preserving order
+    unique_questions = list(dict.fromkeys(questions))
+
+    status = (
+        "needs_information"
+        if missing_datasets or missing_metadata or unique_questions
+        else "ready_for_extraction"
+    )
+
+    return OrganizedRequirements(
+        problem_type=problem_type,
+        business_domain=analysis.business_domain,
+        objective=resolved_objective,
+        supported_objectives=supported_objectives,
+        required_top_level_fields=list(REQUIRED_FIELDS[problem_type]),
+        required_datasets=required_datasets,
+        optional_datasets=optional_datasets,
+        relevant_constraint_categories=list(SUPPORTED_CONSTRAINTS[problem_type]),
+        provided_datasets=provided,
+        missing_datasets=missing_datasets,
+        missing_metadata=missing_metadata,
+        clarification_questions=unique_questions,
+        status=status,
     )
 
 

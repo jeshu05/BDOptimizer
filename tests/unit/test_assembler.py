@@ -201,3 +201,237 @@ def test_reject_choice_with_unknown_operation():
 
     with pytest.raises(ValueError, match="Unknown operation"):
         assemble_choices(jobs, machine_rows, choice_rows)
+
+
+# FROZEN ASSIGNMENT & FULL SCHEDULING ASSEMBLER TESTS
+
+from packages.ingestion.assembler import (
+    assemble_frozen,
+    assemble_scheduling_input,
+    assemble_scheduling_from_directory,
+)
+
+
+def _sample_machines_and_jobs():
+    machine_rows = [{"machine_code": "M-01"}, {"machine_code": "M-02"}]
+    outage_rows = [{"machine_code": "M-01", "downtime_start": "40", "downtime_end": "50"}]
+    machines = assemble_machines(machine_rows, outage_rows)
+
+    job_rows = [
+        {
+            "job_id": "J-01",
+            "release_time": "5",
+            "due_date": "60",
+            "deadline": "80",
+            "job_priority": "2.0",
+            "return_duration": "",
+        }
+    ]
+    operation_rows = [
+        {"job_id": "J-01", "operation_id": "OP-01"},
+        {"job_id": "J-01", "operation_id": "OP-02"},
+    ]
+    jobs = assemble_jobs(job_rows, operation_rows)
+    choice_rows = [
+        {
+            "job_id": "J-01",
+            "operation_id": "OP-01",
+            "eligible_machine": "M-01",
+            "processing_time": "20",
+        },
+        {
+            "job_id": "J-01",
+            "operation_id": "OP-02",
+            "eligible_machine": "M-02",
+            "processing_time": "15",
+        },
+    ]
+    assemble_choices(jobs, machine_rows, choice_rows)
+    return machines, jobs
+
+
+def test_assemble_frozen_valid():
+    machines, jobs = _sample_machines_and_jobs()
+    frozen_rows = [
+        {
+            "job_id": "J-01",
+            "operation_id": "OP-01",
+            "machine_code": "M-01",
+            "frozen_start": "10",
+            "frozen_end": "30",
+        }
+    ]
+
+    frozen = assemble_frozen(jobs, machines, frozen_rows, horizon=100)
+
+    assert len(frozen) == 1
+    assert frozen[0].operation == "J-01:OP-01"
+    assert frozen[0].machine == "M-01"
+    assert frozen[0].start == 10
+    assert frozen[0].end == 30
+
+
+def test_reject_frozen_outage_overlap():
+    machines, jobs = _sample_machines_and_jobs()
+    frozen_rows = [
+        {
+            "job_id": "J-01",
+            "operation_id": "OP-01",
+            "machine_code": "M-01",
+            "frozen_start": "30",
+            "frozen_end": "50",
+        }
+    ]
+
+    with pytest.raises(ValueError, match="overlaps outage"):
+        assemble_frozen(jobs, machines, frozen_rows, horizon=100)
+
+
+def test_reject_frozen_ineligible_machine_or_duration_mismatch():
+    machines, jobs = _sample_machines_and_jobs()
+    with pytest.raises(ValueError, match="not an eligible choice"):
+        assemble_frozen(
+            jobs,
+            machines,
+            [
+                {
+                    "job_id": "J-01",
+                    "operation_id": "OP-01",
+                    "machine_code": "M-02",
+                    "frozen_start": "10",
+                    "frozen_end": "30",
+                }
+            ],
+        )
+
+    with pytest.raises(ValueError, match="Frozen duration"):
+        assemble_frozen(
+            jobs,
+            machines,
+            [
+                {
+                    "job_id": "J-01",
+                    "operation_id": "OP-01",
+                    "machine_code": "M-01",
+                    "frozen_start": "10",
+                    "frozen_end": "25",
+                }
+            ],
+        )
+
+
+def test_reject_frozen_exceeds_horizon_or_deadline():
+    machines, jobs = _sample_machines_and_jobs()
+    with pytest.raises(ValueError, match="exceeds planning horizon"):
+        assemble_frozen(
+            jobs,
+            machines,
+            [
+                {
+                    "job_id": "J-01",
+                    "operation_id": "OP-01",
+                    "machine_code": "M-01",
+                    "frozen_start": "85",
+                    "frozen_end": "105",
+                }
+            ],
+            horizon=100,
+        )
+
+
+def test_reject_unsupported_column_in_machines():
+    with pytest.raises(ValueError, match="Unsupported columns"):
+        assemble_machines(
+            [{"machine_code": "M-01", "capacity": "100"}],
+            [],
+        )
+
+
+def test_assemble_scheduling_input_complete():
+    result = assemble_scheduling_input(
+        machine_rows=[{"machine_code": "M-01"}],
+        outage_rows=[{"machine_code": "M-01", "downtime_start": "30", "downtime_end": "40"}],
+        job_rows=[
+            {
+                "job_id": "J-01",
+                "release_time": "0",
+                "due_date": "25",
+                "deadline": "50",
+                "job_priority": "3",
+                "return_duration": "",
+            }
+        ],
+        operation_rows=[{"job_id": "J-01", "operation_id": "OP-01"}],
+        choice_rows=[
+            {
+                "job_id": "J-01",
+                "operation_id": "OP-01",
+                "eligible_machine": "M-01",
+                "processing_time": "15",
+            }
+        ],
+        frozen_rows=[
+            {
+                "job_id": "J-01",
+                "operation_id": "OP-01",
+                "machine_code": "M-01",
+                "frozen_start": "5",
+                "frozen_end": "20",
+            }
+        ],
+        horizon=100,
+        objective="weighted_tardiness",
+    )
+
+    assert result.problem_type == "scheduling"
+    assert result.horizon == 100
+    assert result.objective == "weighted_tardiness"
+    assert len(result.machines) == 1
+    assert len(result.jobs) == 1
+    assert len(result.frozen) == 1
+    assert result.frozen[0].operation == "J-01:OP-01"
+
+
+def test_assemble_scheduling_rejects_missing_horizon_or_unsupported_objective():
+    kwargs = dict(
+        machine_rows=[{"machine_code": "M-01"}],
+        job_rows=[{"job_id": "J-01"}],
+        operation_rows=[{"job_id": "J-01", "operation_id": "OP-01"}],
+        choice_rows=[
+            {
+                "job_id": "J-01",
+                "operation_id": "OP-01",
+                "eligible_machine": "M-01",
+                "processing_time": "10",
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="horizon"):
+        assemble_scheduling_input(**kwargs, horizon=0)
+
+    with pytest.raises(ValueError, match="Unsupported scheduling objective"):
+        assemble_scheduling_input(**kwargs, horizon=100, objective="minimize_cost")
+
+
+def test_assemble_scheduling_from_directory_missing_dir(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        assemble_scheduling_from_directory(tmp_path / "missing", horizon=100)
+
+
+def test_assemble_jobs_handles_none_optional_values():
+    jobs = assemble_jobs(
+        [
+            {
+                "job_id": "J-01",
+                "release_time": None,
+                "due_date": None,
+                "deadline": None,
+                "job_priority": None,
+                "return_duration": None,
+            }
+        ],
+        [{"job_id": "J-01", "operation_id": "OP-01"}],
+    )
+    assert len(jobs) == 1
+    assert jobs[0].release is None
+    assert jobs[0].due is None
